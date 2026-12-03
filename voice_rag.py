@@ -9,12 +9,10 @@ import os
 import re
 import sys
 import wave
-import winsound
 from pathlib import Path
 
 import httpx
 import numpy as np
-import sounddevice as sd
 from dotenv import load_dotenv
 from google import genai
 
@@ -144,12 +142,14 @@ def speak(text, out_path=OUT_WAV, play=True, language="English"):
     else:
         raise RuntimeError(" | ".join(errors))
     if play:
+        import winsound  # terminal use on Windows only; the web app passes play=False
         winsound.PlaySound(str(out_path), winsound.SND_FILENAME)
     return out_path
 
 
 def record(out_path=MIC_WAV, rate=16000):
     """Record from the default mic between two Enter presses; saves a 16 kHz mono WAV."""
+    import sounddevice as sd  # needs a local mic; imported here so servers without audio libraries can still run the app
     frames = []
     input("Press Enter and ask your question...")
     with sd.InputStream(samplerate=rate, channels=1, dtype="int16", callback=lambda d, *_: frames.append(d.copy())):

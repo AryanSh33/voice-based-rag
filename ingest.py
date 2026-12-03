@@ -1,10 +1,13 @@
+import os
 from pathlib import Path
 
 import chromadb
 import pypdfium2 as pdfium
 
-DATA_DIR = Path(__file__).parent / "data"
-DB_DIR = Path(__file__).parent / "chroma_db"
+# STORAGE_DIR points both at a persistent disk when hosted (e.g. Render); locally they sit next to the code.
+_STORAGE = Path(os.environ.get("STORAGE_DIR", Path(__file__).parent))
+DATA_DIR = _STORAGE / "data"
+DB_DIR = _STORAGE / "chroma_db"
 
 
 def chunk_text(text, size=1000, overlap=200):
