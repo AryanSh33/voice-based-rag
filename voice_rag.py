@@ -73,8 +73,8 @@ def answer(query, chunks, language="english"):
     return resp.text
 
 
-def speak(text, out_path=OUT_WAV):
-    """Text -> speech with Gemini TTS; saves a WAV and plays it."""
+def speak(text, out_path=OUT_WAV, play=True):
+    """Text -> speech with Gemini TTS; saves a WAV and plays it (play=False just saves it, e.g. for the web UI)."""
     client = genai.Client(http_options={"api_version": "v1beta"})
     interaction = client.interactions.create(
         model=TTS_MODEL,
@@ -83,7 +83,8 @@ def speak(text, out_path=OUT_WAV):
         generation_config={"speech_config": [{"voice": "Kore"}]},
     )
     Path(out_path).write_bytes(base64.b64decode(interaction.output_audio.data))  # already WAV with header
-    winsound.PlaySound(str(out_path), winsound.SND_FILENAME)
+    if play:
+        winsound.PlaySound(str(out_path), winsound.SND_FILENAME)
     return out_path
 
 
