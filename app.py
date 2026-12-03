@@ -2,12 +2,16 @@
 
 Run: streamlit run app.py
 """
+import json
+import tempfile
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import streamlit as st
 
 from ingest import DATA_DIR, delete_document, ingest_pdf, retrieve
-from voice_rag import MIC_WAV, answer, speak, to_english, transcribe
+from voice_rag import LANGUAGES, MIC_WAV, answer, speak, to_english, transcribe
 
 st.set_page_config(page_title="Ask your documents", page_icon=":material/mic:")
 
@@ -18,10 +22,12 @@ ss.setdefault("upload_turn", 0)
 ss.setdefault("error", None)  # (title, detail) shown above the mic
 ss.setdefault("flash", None)  # one-shot toast after a rerun
 ss.setdefault("autoplay", False)
+ss.setdefault("tts_pool", ThreadPoolExecutor(max_workers=2))
+TTS_TIMEOUT = 60
 
 # .ux-profile.md wants 44x44px targets; Streamlit's mic button is 20px and buttons are 40px, with no setting for it.
 st.html("""<style>
-.st-key-mic button, .st-key-docs button { min-width: 44px; min-height: 44px; }
+.st-key-mic button, .st-key-docs button, [class*="st-key-say_"] button { min-width: 44px; min-height: 44px; }
 .st-key-mic [data-testid="stAudioInput"] button svg { width: 28px; height: 28px; }
 </style>""")
 
@@ -30,9 +36,36 @@ def friendly(err):
     """Turn a raw exception into one line a person can act on."""
     if isinstance(err, KeyError) and "API_KEY" in str(err):
         return f"The {err.args[0]} is missing. Add it to the .env file and restart the app."
+    if "429" in str(err) or "rate limit" in str(err).lower():
+        return ("The voice service's quota is used up for now (Gemini's free voice allows 10 answers a day)."
+                " It resets daily, or you can upgrade at ai.dev/rate-limit.")
     if isinstance(err, OSError) and "connect" in str(err).lower():
         return "I couldn't reach the internet. Check your connection and try again."
     return str(err)
+
+
+def browser_speech(text, language):
+    """HTML that reads text aloud with the browser's own voice (free, no quota), used when Gemini's voice fails."""
+    lang = f"{LANGUAGES[language]}-IN"
+    # json.dumps makes a safe JS string; escaping "<" stops the answer text from closing the <script> tag.
+    js_text = json.dumps(text).replace("<", "\\u003c")
+    return f"""<script>
+(() => {{
+  const synth = window.speechSynthesis, text = {js_text}, lang = "{lang}";
+  if (!synth) return;
+  const say = () => {{
+    const voices = synth.getVoices(), code = lang.slice(0, 2);
+    const voice = voices.find(v => v.lang.replace("_", "-") === lang) || voices.find(v => v.lang.startsWith(code));
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = lang;
+    if (voice) u.voice = voice;
+    synth.cancel();
+    synth.speak(u);
+  }};
+  synth.getVoices().length ? say() : synth.addEventListener("voiceschanged", say, {{ once: true }});
+}})();
+// {uuid.uuid4().hex} (new content each time, so the browser runs it again)
+</script>"""
 
 
 if ss.flash:
@@ -95,17 +128,24 @@ with st.sidebar:
 
 # ---- Main: voice conversation ----
 st.title("Ask your documents")
-st.caption("Speak in any language. I'll answer from your PDFs, in the language you used.")
+st.caption("Pick your language, then ask. I'll answer from your PDFs in that language.")
+language_choice = st.segmented_control("Language", list(LANGUAGES), default="English", required=True, key="language")
 
 for i, turn in enumerate(ss.history):
     with st.chat_message("user"):
         st.markdown(turn["question"])
-        st.caption(f"Heard in {turn['language'].title()}")
+        st.caption(f"Asked in {turn['language']}")
     with st.chat_message("assistant"):
         st.markdown(turn["answer"])
+        last = i == len(ss.history) - 1
         if turn["audio"]:
-            last = i == len(ss.history) - 1
             st.audio(turn["audio"], autoplay=last and ss.autoplay, alt="Spoken answer")
+        else:
+            clicked = st.button("Read aloud", key=f"say_{i}", icon=":material/volume_up:")
+            if clicked or (last and ss.autoplay):
+                st.html(browser_speech(turn["answer"], turn["language"]), unsafe_allow_javascript=True)
+            st.caption(f"{turn['voice_note']} Using your browser's voice instead. If you hear nothing, your "
+                       f"browser has no {turn['language']} voice; Microsoft Edge has all five languages.")
 ss.autoplay = False
 
 if ss.error:
@@ -124,7 +164,7 @@ if recording:
     with st.status("Working on it…", expanded=True) as status:
         try:
             st.write("Listening to your question…")
-            question, language = transcribe(MIC_WAV)
+            question, language = transcribe(MIC_WAV, language_choice)
             if not question:
                 raise ValueError("I didn't catch anything. Check your microphone and try again.")
         except Exception as e:
@@ -137,15 +177,25 @@ if recording:
                 raise ValueError("There are no documents yet. Add a PDF in the sidebar first.")
             st.write("Writing the answer…")
             reply = answer(question, chunks, language)
+            st.markdown(reply)  # show the text now; the voice can take a while
         except Exception as e:
             ss.error = ("I couldn't answer that", friendly(e))
             st.rerun()
+        voice_note = None
         try:
             st.write("Recording the spoken answer…")
-            audio = Path(speak(reply, play=False)).read_bytes()
+            out = Path(tempfile.gettempdir()) / f"answer_{uuid.uuid4().hex}.wav"  # own file: a late, timed-out call can't overwrite it
+            # The TTS request has no timeout of its own and can stall for minutes, so cap the wait.
+            ss.tts_pool.submit(speak, reply, out, False, language).result(timeout=TTS_TIMEOUT)
+            audio = out.read_bytes()
+            out.unlink(missing_ok=True)
+        except TimeoutError:
+            audio = None  # the browser's voice reads it instead
+            voice_note = f"Gemini's voice didn't respond within {TTS_TIMEOUT} seconds."
         except Exception as e:
-            audio = None  # keep the written answer even if the voice fails
-            ss.error = ("I wrote the answer but couldn't read it aloud", friendly(e))
-    ss.history.append({"question": question, "language": language, "answer": reply, "audio": audio})
+            audio = None
+            voice_note = friendly(e)
+    ss.history.append({"question": question, "language": language, "answer": reply, "audio": audio,
+                       "voice_note": voice_note})
     ss.autoplay = True
     st.rerun()

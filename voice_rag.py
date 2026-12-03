@@ -1,10 +1,12 @@
 """Voice RAG: transcribe(audio) -> retrieve(query) -> answer(query, chunks) -> speak(text).
 
 STT follows FreeFlow (github.com/zachlatta/freeflow): Groq Whisper large-v3.
-Keys: GROQ_API_KEY, GEMINI_API_KEY, read from .env or the environment.
+Keys: GROQ_API_KEY, GEMINI_API_KEY, SARVAM_API_KEY (optional, voice), read from .env or the environment.
 """
 import base64
+import io
 import os
+import re
 import sys
 import wave
 import winsound
@@ -24,25 +26,32 @@ GROQ_STT_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 STT_MODEL = "whisper-large-v3"
 ANSWER_MODEL = "gemini-3.5-flash-lite"
 TTS_MODEL = "gemini-3.8-flash-lite-tts"
+SARVAM_TTS_URL = "https://api.sarvam.ai/text-to-speech"
+SARVAM_MODEL = "bulbul:v3"
+SARVAM_MAX_CHARS = 2500
 OUT_WAV = Path(__file__).parent / "answer.wav"
 MIC_WAV = Path(__file__).parent / "question.wav"
 
 
-def transcribe(audio_path):
-    """Speech -> (text, language) with Groq Whisper, the same call FreeFlow makes. Language is auto-detected."""
+# The only languages the app supports. Whisper is told the language instead of guessing,
+# because it often hears spoken Hindi as Urdu.
+LANGUAGES = {"English": "en", "Hindi": "hi", "Marathi": "mr", "Kannada": "kn", "Telugu": "te"}
+
+
+def transcribe(audio_path, language="English"):
+    """Speech -> (text, language) with Groq Whisper, the same call FreeFlow makes, in one of LANGUAGES."""
     path = Path(audio_path)
     with path.open("rb") as f:
         r = httpx.post(
             GROQ_STT_URL,
             headers={"Authorization": f"Bearer {os.environ['GROQ_API_KEY']}"},
-            data={"model": STT_MODEL, "response_format": "verbose_json"},  # verbose_json adds "language"
+            data={"model": STT_MODEL, "language": LANGUAGES[language]},
             files={"file": (path.name, f)},  # Groq accepts wav/mp3/m4a/ogg/webm/flac, max 25 MB on free tier
             timeout=60,
         )
     if r.status_code != 200:
         raise RuntimeError(f"Groq STT {r.status_code}: {r.text}")
-    body = r.json()
-    return body["text"].strip(), body.get("language", "english")
+    return r.json()["text"].strip(), language
 
 
 def to_english(query, language):
@@ -73,9 +82,41 @@ def answer(query, chunks, language="english"):
     return resp.text
 
 
-def speak(text, out_path=OUT_WAV, play=True):
-    """Text -> speech with Gemini TTS; saves a WAV and plays it (play=False just saves it, e.g. for the web UI)."""
-    client = genai.Client(http_options={"api_version": "v1beta"})
+def _sarvam_tts(text, language, out_path):
+    """Sarvam Bulbul TTS (natural Indian voices). One request takes at most 2,500 characters, so long
+    answers are sent in sentence-sized pieces and the WAVs joined."""
+    pieces, cur = [], ""
+    for sentence in re.split(r"(?<=[.!?।])\s+", text.strip()):
+        if cur and len(cur) + len(sentence) + 1 > SARVAM_MAX_CHARS:
+            pieces.append(cur)
+            cur = ""
+        cur = f"{cur} {sentence}".strip()
+    pieces.append(cur)
+    pieces = [p[i:i + SARVAM_MAX_CHARS] for p in pieces for i in range(0, len(p), SARVAM_MAX_CHARS)]  # one huge sentence
+    out = None
+    try:
+        for piece in pieces:
+            r = httpx.post(
+                SARVAM_TTS_URL,
+                headers={"api-subscription-key": os.environ["SARVAM_API_KEY"]},
+                json={"text": piece, "language_code": f"{LANGUAGES[language]}-IN", "model": SARVAM_MODEL},
+                timeout=60,
+            )
+            if r.status_code != 200:
+                raise RuntimeError(f"Sarvam TTS {r.status_code}: {r.text}")
+            with wave.open(io.BytesIO(base64.b64decode("".join(r.json()["audios"])))) as w:
+                if out is None:
+                    out = wave.open(str(out_path), "wb")
+                    out.setparams(w.getparams())
+                out.writeframes(w.readframes(w.getnframes()))
+    finally:
+        if out is not None:
+            out.close()
+
+
+def _gemini_tts(text, out_path):
+    # No SDK retries: on a 429 (free tier: 10 voice answers a day) it otherwise retries silently for hours.
+    client = genai.Client(http_options={"api_version": "v1beta", "timeout": 60_000, "retry_options": {"attempts": 1}})
     interaction = client.interactions.create(
         model=TTS_MODEL,
         input=[{"type": "user_input", "content": [{"type": "text", "text": text}]}],
@@ -83,6 +124,25 @@ def speak(text, out_path=OUT_WAV, play=True):
         generation_config={"speech_config": [{"voice": "Kore"}]},
     )
     Path(out_path).write_bytes(base64.b64decode(interaction.output_audio.data))  # already WAV with header
+
+
+def speak(text, out_path=OUT_WAV, play=True, language="English"):
+    """Text -> speech; saves a WAV and plays it (play=False just saves it, e.g. for the web UI).
+
+    Tries Sarvam first (when SARVAM_API_KEY is set), then Gemini (free tier: 10 answers a day).
+    If both fail it raises; the web UI then reads the answer with the browser's own voice.
+    """
+    errors = []
+    for name, tts in (("Sarvam", lambda: _sarvam_tts(text, language, out_path)), ("Gemini", lambda: _gemini_tts(text, out_path))):
+        if name == "Sarvam" and not os.environ.get("SARVAM_API_KEY"):
+            continue
+        try:
+            tts()
+            break
+        except Exception as e:
+            errors.append(f"{name}: {e}")
+    else:
+        raise RuntimeError(" | ".join(errors))
     if play:
         winsound.PlaySound(str(out_path), winsound.SND_FILENAME)
     return out_path
@@ -102,15 +162,18 @@ def record(out_path=MIC_WAV, rate=16000):
     return out_path
 
 
-def ask(audio_path, k=4):
-    query, language = transcribe(audio_path)
+def ask(audio_path, language="English", k=4):
+    query, language = transcribe(audio_path, language)
     print(f"Q ({language}):", query)
     text = answer(query, retrieve(to_english(query, language), k=k), language)
     print("A:", text)
-    speak(text)
+    speak(text, language=language)
     return text
 
 
 if __name__ == "__main__":
-    # A file path still works; with no argument, record from the mic.
-    ask(sys.argv[1] if len(sys.argv) > 1 else record())
+    # Usage: python voice_rag.py [audio_file] [English|Hindi|Marathi|Kannada|Telugu]; no file records from the mic.
+    args = sys.argv[1:]
+    lang = next((a.title() for a in args if a.title() in LANGUAGES), "English")
+    files = [a for a in args if a.title() not in LANGUAGES]
+    ask(files[0] if files else record(), lang)
