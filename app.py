@@ -2,8 +2,11 @@
 
 Run: streamlit run app.py
 """
+import hmac
 import json
+import os
 import tempfile
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -27,9 +30,42 @@ TTS_TIMEOUT = 60
 
 # .ux-profile.md wants 44x44px targets; Streamlit's mic button is 20px and buttons are 40px, with no setting for it.
 st.html("""<style>
-.st-key-mic button, .st-key-docs button, [class*="st-key-say_"] button { min-width: 44px; min-height: 44px; }
+.st-key-mic button, .st-key-docs button, .st-key-sign_out button, [class*="st-key-say_"] button { min-width: 44px; min-height: 44px; }
 .st-key-mic [data-testid="stAudioInput"] button svg { width: 28px; height: 28px; }
 </style>""")
+
+
+def sign_in_page():
+    """Centered sign-in card. Credentials come from APP_USERNAME / APP_PASSWORD in .env."""
+    _, mid, _ = st.columns([1, 2, 1])
+    with mid:
+        st.title("Sign in")
+        st.caption("Sign in to ask questions about your documents.")
+        user, pw = os.environ.get("APP_USERNAME"), os.environ.get("APP_PASSWORD")
+        if not user or not pw:
+            # Fail closed: no credentials configured means nobody gets in.
+            st.error("Add APP_USERNAME and APP_PASSWORD to the .env file, then restart the app.",
+                     title="Sign-in isn't set up yet")
+            return
+        with st.form("sign_in"):
+            name = st.text_input("Username", autocomplete="username")
+            secret = st.text_input("Password", type="password", autocomplete="current-password")
+            submitted = st.form_submit_button("Sign in", type="primary", width="stretch")
+        if submitted:
+            # compare_digest keeps the check constant-time, so timing doesn't leak how much matched.
+            ok = hmac.compare_digest(name.strip().encode(), user.encode()) & hmac.compare_digest(secret.encode(), pw.encode())
+            if ok:
+                ss.signed_in = True
+                st.rerun()
+            time.sleep(1)  # shortcut: slows guessing but no lockout; add one if the app is ever exposed publicly
+            st.error("That username or password doesn't match. Check them and try again.", icon=":material/error:")
+
+
+ss.setdefault("signed_in", False)
+if not ss.signed_in:
+    sign_in_page()
+    st.stop()
+
 
 
 def friendly(err):
@@ -124,6 +160,11 @@ with st.sidebar:
                 ss.flash = f"Added {dest.name}"
                 ss.upload_turn += 1
                 st.rerun()
+
+    st.divider()
+    if st.button("Sign out", icon=":material/logout:", key="sign_out"):
+        ss.clear()  # drop the conversation too, so the next person starts clean
+        st.rerun()
 
 
 # ---- Main: voice conversation ----
