@@ -5,7 +5,8 @@ services:
     runtime: python
     # shortcut: free plan has no disk, so uploaded PDFs and the index are wiped on every restart; use "starter" + a disk to keep them
     plan: free
-    region: singapore    # closest Render region to India
+    # Gemini rejected calls from the Singapore servers ("User location is not supported"); US regions are supported.
+    region: oregon
     buildCommand: pip install -r requirements.txt
     # Listen on all interfaces here: Render's proxy adds HTTPS in front. (Local runs stay on 127.0.0.1 via .streamlit/config.toml.)
     startCommand: streamlit run app.py --server.address 0.0.0.0 --server.port $PORT --server.headless true
