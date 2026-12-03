@@ -3,7 +3,8 @@ services:
   - type: web
     name: voice-rag
     runtime: python
-    plan: starter        # persistent disks need a paid plan; raise to "standard" if it runs out of memory
+    # shortcut: free plan has no disk, so uploaded PDFs and the index are wiped on every restart; use "starter" + a disk to keep them
+    plan: free
     region: singapore    # closest Render region to India
     buildCommand: pip install -r requirements.txt
     # Listen on all interfaces here: Render's proxy adds HTTPS in front. (Local runs stay on 127.0.0.1 via .streamlit/config.toml.)
@@ -12,8 +13,6 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.9
-      - key: STORAGE_DIR    # uploaded PDFs and the search index live on the disk below, so they survive restarts
-        value: /var/data
       # Secrets: Render asks for these when you create the Blueprint. Never commit them.
       - key: GROQ_API_KEY
         sync: false
@@ -25,7 +24,3 @@ services:
         sync: false
       - key: APP_PASSWORD
         sync: false
-    disk:
-      name: voice-rag-data
-      mountPath: /var/data
-      sizeGB: 1
