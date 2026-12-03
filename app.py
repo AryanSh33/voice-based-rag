@@ -5,7 +5,9 @@ Run: streamlit run app.py
 import hmac
 import json
 import os
+import re
 import tempfile
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -14,7 +16,7 @@ from pathlib import Path
 import streamlit as st
 
 from ingest import DATA_DIR, delete_document, ingest_pdf, retrieve
-from voice_rag import LANGUAGES, MIC_WAV, answer, speak, to_english, transcribe
+from voice_rag import LANGUAGES, answer, speak, to_english, transcribe
 
 st.set_page_config(page_title="Ask your documents", page_icon=":material/mic:")
 
@@ -35,6 +37,15 @@ st.html("""<style>
 </style>""")
 
 
+MAX_FAILURES, LOCKOUT_SECONDS = 5, 300
+
+
+@st.cache_resource
+def sign_in_failures():
+    """One counter for the whole server, so opening more browser tabs doesn't give more guesses."""
+    return {"count": 0, "locked_until": 0.0, "lock": threading.Lock()}
+
+
 def sign_in_page():
     """Centered sign-in card. Credentials come from APP_USERNAME / APP_PASSWORD in .env."""
     _, mid, _ = st.columns([1, 2, 1])
@@ -52,12 +63,27 @@ def sign_in_page():
             secret = st.text_input("Password", type="password", autocomplete="current-password")
             submitted = st.form_submit_button("Sign in", type="primary", width="stretch")
         if submitted:
-            # compare_digest keeps the check constant-time, so timing doesn't leak how much matched.
-            ok = hmac.compare_digest(name.strip().encode(), user.encode()) & hmac.compare_digest(secret.encode(), pw.encode())
+            fails = sign_in_failures()
+            with fails["lock"]:
+                wait = fails["locked_until"] - time.time()
+                # compare_digest keeps the check constant-time, so timing doesn't leak how much matched.
+                ok = hmac.compare_digest(name.strip().encode(), user.encode()) & hmac.compare_digest(secret.encode(), pw.encode())
+                if wait <= 0 and ok:
+                    fails["count"] = 0
+                elif wait <= 0:
+                    fails["count"] += 1
+                    if fails["count"] >= MAX_FAILURES:
+                        # shortcut: anyone who can reach the app can lock you out for 5 minutes; fine while it's localhost-only
+                        fails["count"], fails["locked_until"] = 0, time.time() + LOCKOUT_SECONDS
+                        wait = LOCKOUT_SECONDS
+            if wait > 0:
+                st.error(f"Too many wrong tries. Wait {int(wait // 60) + 1} min, then sign in again.",
+                         title="Sign-in is paused", icon=":material/lock_clock:")
+                return
             if ok:
                 ss.signed_in = True
                 st.rerun()
-            time.sleep(1)  # shortcut: slows guessing but no lockout; add one if the app is ever exposed publicly
+            time.sleep(1)
             st.error("That username or password doesn't match. Check them and try again.", icon=":material/error:")
 
 
@@ -78,6 +104,12 @@ def friendly(err):
     if isinstance(err, OSError) and "connect" in str(err).lower():
         return "I couldn't reach the internet. Check your connection and try again."
     return str(err)
+
+
+def plain(text):
+    """Escape markdown so model text shows literally. A PDF could steer the model into writing an image link that
+    the browser would load on its own, sending the conversation to someone else's server."""
+    return re.sub(r"([\\`*_{}\[\]()#+\-.!<>|~$:])", r"\\\1", text)
 
 
 def browser_speech(text, language):
@@ -163,6 +195,7 @@ with st.sidebar:
 
     st.divider()
     if st.button("Sign out", icon=":material/logout:", key="sign_out"):
+        ss.tts_pool.shutdown(wait=False, cancel_futures=True)
         ss.clear()  # drop the conversation too, so the next person starts clean
         st.rerun()
 
@@ -174,10 +207,10 @@ language_choice = st.segmented_control("Language", list(LANGUAGES), default="Eng
 
 for i, turn in enumerate(ss.history):
     with st.chat_message("user"):
-        st.markdown(turn["question"])
+        st.markdown(plain(turn["question"]))
         st.caption(f"Asked in {turn['language']}")
     with st.chat_message("assistant"):
-        st.markdown(turn["answer"])
+        st.markdown(plain(turn["answer"]))
         last = i == len(ss.history) - 1
         if turn["audio"]:
             st.audio(turn["audio"], autoplay=last and ss.autoplay, alt="Spoken answer")
@@ -201,16 +234,20 @@ recording = st.container(key="mic").audio_input(
 if recording:
     ss.error = None
     ss.mic_turn += 1  # next run shows a fresh mic, whatever happens below
-    MIC_WAV.write_bytes(recording.getvalue())
+    # Own file per question, so two people asking at once can't swap recordings.
+    mic_wav = Path(tempfile.gettempdir()) / f"question_{uuid.uuid4().hex}.wav"
+    mic_wav.write_bytes(recording.getvalue())
     with st.status("Working on it…", expanded=True) as status:
         try:
             st.write("Listening to your question…")
-            question, language = transcribe(MIC_WAV, language_choice)
+            question, language = transcribe(mic_wav, language_choice)
             if not question:
                 raise ValueError("I didn't catch anything. Check your microphone and try again.")
         except Exception as e:
             ss.error = ("I couldn't understand the recording", friendly(e))
             st.rerun()
+        finally:
+            mic_wav.unlink(missing_ok=True)
         try:
             st.write("Searching your documents…")
             chunks = retrieve(to_english(question, language))
@@ -218,24 +255,27 @@ if recording:
                 raise ValueError("There are no documents yet. Add a PDF in the sidebar first.")
             st.write("Writing the answer…")
             reply = answer(question, chunks, language)
-            st.markdown(reply)  # show the text now; the voice can take a while
+            st.markdown(plain(reply))  # show the text now; the voice can take a while
         except Exception as e:
             ss.error = ("I couldn't answer that", friendly(e))
             st.rerun()
         voice_note = None
+        st.write("Recording the spoken answer…")
+        out = Path(tempfile.gettempdir()) / f"answer_{uuid.uuid4().hex}.wav"  # own file: a late, timed-out call can't overwrite it
+        job = ss.tts_pool.submit(speak, reply, out, False, language)
         try:
-            st.write("Recording the spoken answer…")
-            out = Path(tempfile.gettempdir()) / f"answer_{uuid.uuid4().hex}.wav"  # own file: a late, timed-out call can't overwrite it
             # The TTS request has no timeout of its own and can stall for minutes, so cap the wait.
-            ss.tts_pool.submit(speak, reply, out, False, language).result(timeout=TTS_TIMEOUT)
+            job.result(timeout=TTS_TIMEOUT)
             audio = out.read_bytes()
-            out.unlink(missing_ok=True)
         except TimeoutError:
             audio = None  # the browser's voice reads it instead
-            voice_note = f"Gemini's voice didn't respond within {TTS_TIMEOUT} seconds."
+            voice_note = f"The voice service didn't respond within {TTS_TIMEOUT} seconds."
         except Exception as e:
             audio = None
             voice_note = friendly(e)
+        finally:
+            # Runs now if the job is done, or when a timed-out job finally finishes, so no WAV is left behind.
+            job.add_done_callback(lambda _: out.unlink(missing_ok=True))
     ss.history.append({"question": question, "language": language, "answer": reply, "audio": audio,
                        "voice_note": voice_note})
     ss.autoplay = True

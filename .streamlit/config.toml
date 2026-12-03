@@ -1,0 +1,5 @@
+[server]
+# Only this computer can open the app. To share it on a network, put it behind an HTTPS proxy first.
+address = "127.0.0.1"
+# Max size of one upload, in MB (Streamlit's default is 200).
+maxUploadSize = 25
