@@ -3,3 +3,37 @@
 address = "127.0.0.1"
 # Max size of one upload, in MB (Streamlit's default is 200).
 maxUploadSize = 25
+
+[theme]
+# Black, white and greys only. Status is carried by words and icons, not by hue.
+base = "light"
+primaryColor = "#141414"
+backgroundColor = "#e6e6e6"
+secondaryBackgroundColor = "#f2f2f2"
+textColor = "#111111"
+linkColor = "#111111"
+borderColor = "#808080"
+redColor = "#333333"
+orangeColor = "#4a4a4a"
+yellowColor = "#5c5c5c"
+greenColor = "#3d3d3d"
+blueColor = "#4a4a4a"
+violetColor = "#4a4a4a"
+grayColor = "#5c5c5c"
+redTextColor = "#111111"
+redBackgroundColor = "#d6d6d6"
+yellowTextColor = "#111111"
+yellowBackgroundColor = "#d6d6d6"
+greenTextColor = "#111111"
+greenBackgroundColor = "#f0f0f0"
+baseRadius = "12px"
+headingFont = "serif"
+headingFontWeights = [400, 400, 400, 500, 500, 500]
+headingFontSizes = ["36px", "24px", "20px", "18px", "16px", "14px"]
+# Room for the flow bar, which floats over the bottom of the page.
+paddingBottom = "9rem"
+
+[theme.sidebar]
+backgroundColor = "#dcdcdc"
+secondaryBackgroundColor = "#ececec"
+paddingBottom = "2rem"
