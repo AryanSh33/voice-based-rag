@@ -2,6 +2,7 @@
 
 Run: streamlit run app.py
 """
+import base64
 import hmac
 import json
 import os
@@ -15,6 +16,7 @@ from pathlib import Path
 
 import streamlit as st
 
+from flowbar import flow_bar
 from ingest import DATA_DIR, delete_document, ingest_pdf, retrieve
 from voice_rag import LANGUAGES, answer, speak, to_english, transcribe
 
@@ -22,18 +24,20 @@ st.set_page_config(page_title="Ask your documents", page_icon=":material/mic:")
 
 ss = st.session_state
 ss.setdefault("history", [])  # one dict per answered question
-ss.setdefault("mic_turn", 0)  # bumping it gives a fresh, empty mic widget
+ss.setdefault("job", None)  # the question being worked on; each rerun does one step of it
+ss.setdefault("reply", None)  # what the flow bar should show for the last question
 ss.setdefault("upload_turn", 0)
-ss.setdefault("error", None)  # (title, detail) shown above the mic
 ss.setdefault("flash", None)  # one-shot toast after a rerun
-ss.setdefault("autoplay", False)
-ss.setdefault("tts_pool", ThreadPoolExecutor(max_workers=2))
+ss.setdefault("pool", ThreadPoolExecutor(max_workers=8))  # room for calls that stall after a cancel
 TTS_TIMEOUT = 60
 
-# .ux-profile.md wants 44x44px targets; Streamlit's mic button is 20px and buttons are 40px, with no setting for it.
+# .ux-profile.md wants 44x44px targets; Streamlit's buttons are 40px, with no setting for it.
 st.html("""<style>
-.st-key-mic button, .st-key-docs button, .st-key-sign_out button, [class*="st-key-say_"] button { min-width: 44px; min-height: 44px; }
-.st-key-mic [data-testid="stAudioInput"] button svg { width: 28px; height: 28px; }
+.st-key-language button, .st-key-docs button, .st-key-sign_out button, [class*="st-key-say_"] button { min-width: 44px; min-height: 44px; }
+/* The theme fades captions to about 3.5:1 on grey; AA needs 4.5:1. */
+[data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p { color: #505050; opacity: 1; }
+.st-key-language button[aria-checked="true"] { background: #141414 !important; }
+.st-key-language button[aria-checked="true"] * { color: #fff; }
 </style>""")
 
 
@@ -169,6 +173,7 @@ with st.sidebar:
             with st.container(horizontal=True, vertical_alignment="center"):
                 st.markdown(f":material/description: {p.name}", width="stretch")
                 if st.button("Delete", key=f"del_{p.name}", type="tertiary", icon=":material/delete:",
+                             disabled=bool(ss.job),  # the reruns between steps would close the confirm dialog
                              help=f"Delete {p.name}"):
                     confirm_delete(p.name)
 
@@ -195,88 +200,159 @@ with st.sidebar:
 
     st.divider()
     if st.button("Sign out", icon=":material/logout:", key="sign_out"):
-        ss.tts_pool.shutdown(wait=False, cancel_futures=True)
+        ss.pool.shutdown(wait=False, cancel_futures=True)
         ss.clear()  # drop the conversation too, so the next person starts clean
         st.rerun()
 
 
 # ---- Main: voice conversation ----
-st.title("Ask your documents")
-st.caption("Pick your language, then ask. I'll answer from your PDFs in that language.")
-language_choice = st.segmented_control("Language", list(LANGUAGES), default="English", required=True, key="language")
+MAX_QUESTION, MAX_AUDIO = 500, 10 * 1024 * 1024
+AUDIO_SUFFIX = {"audio/webm": ".webm", "audio/ogg": ".ogg", "audio/mp4": ".m4a"}  # what browsers record; Groq reads the suffix
+STAGES = {"transcribe": "Transcribing", "search": "Searching your documents", "answer": "Writing the answer"}
 
-for i, turn in enumerate(ss.history):
-    with st.chat_message("user"):
-        st.markdown(plain(turn["question"]))
-        st.caption(f"Asked in {turn['language']}")
-    with st.chat_message("assistant"):
-        st.markdown(plain(turn["answer"]))
-        last = i == len(ss.history) - 1
-        if turn["audio"]:
-            st.audio(turn["audio"], autoplay=last and ss.autoplay, alt="Spoken answer")
-        else:
-            clicked = st.button("Read aloud", key=f"say_{i}", icon=":material/volume_up:")
-            if clicked or (last and ss.autoplay):
-                st.html(browser_speech(turn["answer"], turn["language"]), unsafe_allow_javascript=True)
-            st.caption(f"{turn['voice_note']} Using your browser's voice instead. If you hear nothing, your "
-                       f"browser has no {turn['language']} voice; Microsoft Edge has all five languages.")
-ss.autoplay = False
 
-if ss.error:
-    title, detail = ss.error
-    st.error(detail, title=title, icon=":material/error:")
+def on_ask():
+    """The flow bar sent a recording or a typed question. Replaces whatever was running."""
+    req = ss.flow.ask
+    if not isinstance(req, dict):
+        return
+    question = str(req.get("question") or "").strip()[:MAX_QUESTION]
+    ss.job = {"id": str(req.get("id"))[:40], "language": ss.language, "voice": bool(req.get("voice")),
+              "question": question, "audio": req.get("audio"), "mime": str(req.get("mime")),
+              "step": "search" if question else "transcribe"}
+    ss.reply = None
 
-recording = st.container(key="mic").audio_input(
-    "Click the mic to start, click again to stop" if not ss.history else "Ask another question",
-    key=f"mic_{ss.mic_turn}",
-)
 
-if recording:
-    ss.error = None
-    ss.mic_turn += 1  # next run shows a fresh mic, whatever happens below
+def on_cancel():
+    ss.job = None
+
+
+def fail(job, title, detail, retry=False, works=None):
+    ss.reply = {"id": job["id"], "question": job["question"],
+                "error": {"title": title, "detail": detail, "retry": retry, "works": works}}
+    ss.job = None
+
+
+def hear(job):
+    """Recording -> text."""
+    audio = base64.b64decode(str(job["audio"] or ""), validate=True)
+    if len(audio) > MAX_AUDIO:
+        raise ValueError("That recording is too long. Try a shorter question.")
+    suffix = AUDIO_SUFFIX.get(job["mime"].split(";")[0])
+    if not suffix:
+        raise ValueError("Your browser recorded in a format I can't read. Try Chrome, Edge, Firefox or Safari.")
+    if len(audio) < 1024:
+        return ""
     # Own file per question, so two people asking at once can't swap recordings.
-    mic_wav = Path(tempfile.gettempdir()) / f"question_{uuid.uuid4().hex}.wav"
-    mic_wav.write_bytes(recording.getvalue())
-    with st.status("Working on it…", expanded=True) as status:
+    path = Path(tempfile.gettempdir()) / f"question_{uuid.uuid4().hex}{suffix}"
+    try:
+        path.write_bytes(audio)
+        return transcribe(path, job["language"])[0]
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def spoken_wav(text, language):
+    """Text -> WAV bytes."""
+    path = Path(tempfile.gettempdir()) / f"answer_{uuid.uuid4().hex}.wav"  # own file: a late, timed-out call can't overwrite it
+    try:
+        speak(text, path, False, language)
+        return path.read_bytes()
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def once(job, fn, *args, timeout=None):
+    """Run fn in the background and wait. If the page reruns mid-step (say, a new language is picked), the step
+    starts over but waits for the call already running, so no API is paid for twice."""
+    if not job.get("call"):
+        job["call"] = ss.pool.submit(fn, *args)
+    return job["call"].result(timeout=timeout)
+
+
+def run_step(job):
+    """Do one step, then rerun: the bar shows each stage, and a cancel or a new question lands between steps.
+    A cancelled run can't write its late result, because Streamlit stops a replaced run at its next session access."""
+    if job["step"] == "transcribe":
         try:
-            st.write("Listening to your question…")
-            question, language = transcribe(mic_wav, language_choice)
-            if not question:
-                raise ValueError("I didn't catch anything. Check your microphone and try again.")
+            question = once(job, hear, job)
         except Exception as e:
-            ss.error = ("I couldn't understand the recording", friendly(e))
-            st.rerun()
-        finally:
-            mic_wav.unlink(missing_ok=True)
+            return fail(job, "I couldn't transcribe that", friendly(e))
+        if question:
+            ss.job = {**job, "question": question, "audio": None, "step": "search", "call": None}
+        else:
+            ss.reply, ss.job = {"id": job["id"], "hint": "Didn't catch that"}, None
+    elif job["step"] == "search":
         try:
-            st.write("Searching your documents…")
-            chunks = retrieve(to_english(question, language))
-            if not chunks:
-                raise ValueError("There are no documents yet. Add a PDF in the sidebar first.")
-            st.write("Writing the answer…")
-            reply = answer(question, chunks, language)
-            st.markdown(plain(reply))  # show the text now; the voice can take a while
+            chunks = once(job, lambda: retrieve(to_english(job["question"], job["language"])))
         except Exception as e:
-            ss.error = ("I couldn't answer that", friendly(e))
-            st.rerun()
-        voice_note = None
-        st.write("Recording the spoken answer…")
-        out = Path(tempfile.gettempdir()) / f"answer_{uuid.uuid4().hex}.wav"  # own file: a late, timed-out call can't overwrite it
-        job = ss.tts_pool.submit(speak, reply, out, False, language)
+            return fail(job, "I couldn't search your documents", friendly(e), retry=True)
+        if not chunks:
+            return fail(job, "There are no documents yet", "Open the sidebar and add a PDF, then ask again.", retry=True,
+                        works="Adding a PDF takes a few seconds.")
+        ss.job = {**job, "chunks": chunks, "step": "answer", "call": None}
+    elif job["step"] == "answer":
+        try:
+            reply = once(job, answer, job["question"], job["chunks"], job["language"])
+            if not reply:
+                raise ValueError("The answer came back empty. Try again, or ask it another way.")
+        except Exception as e:
+            return fail(job, "I couldn't answer that", friendly(e), retry=True)
+        pages = {}
+        for c in job["chunks"]:
+            pages.setdefault(c["source"], set()).add(c["page"])
+        source = "; ".join(f"{name}, p. {', '.join(map(str, sorted(p)))}" for name, p in pages.items())
+        if not any(t["id"] == job["id"] for t in ss.history):  # this step can run twice, see once()
+            ss.history.append({"id": job["id"], "question": job["question"], "language": job["language"], "answer": reply,
+                               "source": f"Looked in {source}", "audio": None})
+        ss.reply = {"id": job["id"], "question": job["question"], "result": {
+            "answer": reply, "language": job["language"], "lang": f"{LANGUAGES[job['language']]}-IN",
+            "source": f"Looked in {source}", "voice": "pending" if job["voice"] else "off"}}
+        ss.job = {**job, "step": "voice", "call": None} if job["voice"] else None
+    else:
+        result = ss.reply["result"]
+        audio = note = None
         try:
             # The TTS request has no timeout of its own and can stall for minutes, so cap the wait.
-            job.result(timeout=TTS_TIMEOUT)
-            audio = out.read_bytes()
+            audio = once(job, spoken_wav, result["answer"], job["language"], timeout=TTS_TIMEOUT)
         except TimeoutError:
-            audio = None  # the browser's voice reads it instead
-            voice_note = f"The voice service didn't respond within {TTS_TIMEOUT} seconds."
+            note = f"The voice service didn't respond within {TTS_TIMEOUT} seconds."
         except Exception as e:
-            audio = None
-            voice_note = friendly(e)
-        finally:
-            # Runs now if the job is done, or when a timed-out job finally finishes, so no WAV is left behind.
-            job.add_done_callback(lambda _: out.unlink(missing_ok=True))
-    ss.history.append({"question": question, "language": language, "answer": reply, "audio": audio,
-                       "voice_note": voice_note})
-    ss.autoplay = True
+            note = friendly(e)
+        next(t for t in ss.history if t["id"] == job["id"])["audio"] = audio
+        ss.reply = {**ss.reply, "result": {
+            **result, "voice": "audio" if audio else "browser", "audio": base64.b64encode(audio).decode() if audio else None,
+            "note": note and f"{note} Using your browser's voice instead."}}
+        ss.job = None
+
+
+st.title("Ask your documents")
+st.caption("Pick your language, then ask. I'll answer from your PDFs in that language.")
+st.segmented_control("Language", list(LANGUAGES), default="English", required=True, key="language")
+
+job = ss.job
+stage = STAGES.get(job["step"]) if job else None
+flow_bar(
+    key="flow",
+    data={**({"id": job["id"], "question": job["question"], "stage": stage} if stage else ss.reply or {}),
+          "starters": bool(docs) and not ss.history},
+    on_ask_change=on_ask,
+    on_cancel_change=on_cancel,
+)
+
+if ss.history:
+    st.subheader("Your questions")
+for i, turn in reversed(list(enumerate(ss.history))):
+    with st.expander(plain(turn["question"]), key=f"turn_{turn['id']}"):
+        st.markdown(plain(turn["answer"]))
+        if turn["audio"]:
+            st.audio(turn["audio"], alt="Spoken answer")
+        elif st.button("Read aloud", key=f"say_{i}", icon=":material/volume_up:"):
+            st.html(browser_speech(turn["answer"], turn["language"]), unsafe_allow_javascript=True)
+            st.caption(f"If you hear nothing, your browser has no {turn['language']} voice; "
+                       "Microsoft Edge has all five languages.")
+        st.caption(plain(f"Asked in {turn['language']}. {turn['source']}"))
+
+if job:
+    run_step(job)
     st.rerun()

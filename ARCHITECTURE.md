@@ -6,7 +6,8 @@ Voice question in, spoken answer out, grounded in your PDFs. Five languages: Eng
 
 ```mermaid
 flowchart TD
-    U([User picks a language and clicks the mic]) --> REC[Record question<br/>browser mic, 16 kHz WAV]
+    U([User picks a language, then holds Space<br/>or presses the voice button]) --> REC[Record question<br/>browser mic, WebM/Ogg/MP4]
+    TYPE([Or types it: press / or click the bar]) --> LANG
     REC --> STT[Speech to text<br/>Groq Whisper large-v3<br/>language forced to the picked one]
     STT -->|empty or error| ERR1[/Error: couldn't understand the recording/]
     STT --> LANG{English?}
@@ -16,8 +17,9 @@ flowchart TD
     RET -->|no documents| ERR2[/Error: add a PDF first/]
     RET --> ANS[Write the answer<br/>Gemini, only from the chunks,<br/>in the user's language]
     ANS -->|error| ERR3[/Error: couldn't answer/]
-    ANS --> SHOW[Show the written answer]
-    SHOW --> V1
+    ANS --> SHOW[Show the answer card]
+    SHOW -->|voice on| V1
+    SHOW -->|voice off| NEXT
 
     subgraph VOICE [Voice: first one that works]
         V1[1. Sarvam Bulbul v3<br/>natural Indian voices]
@@ -30,7 +32,7 @@ flowchart TD
     V1 -->|ok| PLAY[Play the answer]
     V2 -->|ok| PLAY
     V3 --> PLAY
-    PLAY --> NEXT([Fresh mic for the next question])
+    PLAY --> NEXT([Ready for the next question])
 ```
 
 ## Document workflow
@@ -50,14 +52,15 @@ flowchart LR
 
 | Step | Service / library | Where |
 |---|---|---|
-| UI | Streamlit | `app.py` |
+| Page and pipeline steps | Streamlit; one step per rerun, so each stage shows and can be cancelled | `app.py` (`run_step`) |
+| Voice button, flow bar, answer card | Streamlit component, plain HTML/CSS/JS | `flowbar/` |
 | Speech to text | Groq Whisper `whisper-large-v3` (same call as FreeFlow) | `voice_rag.transcribe` |
 | Translate question to English | Gemini `gemini-3.5-flash-lite` | `voice_rag.to_english` |
 | Search | Chroma, default English embedding model | `ingest.retrieve` |
 | Answer | Gemini `gemini-3.5-flash-lite` | `voice_rag.answer` |
 | Voice 1 | Sarvam `bulbul:v3` | `voice_rag._sarvam_tts` |
 | Voice 2 | Gemini `gemini-3.8-flash-lite-tts` | `voice_rag._gemini_tts` |
-| Voice 3 | Browser `speechSynthesis` | `app.browser_speech` |
+| Voice 3 | Browser `speechSynthesis` | `flowbar/flowbar.mjs`; `app.browser_speech` for older answers |
 | Add / delete PDFs | pypdfium2 + Chroma | `ingest.ingest_pdf`, `ingest.delete_document` |
 
 Why the question is translated: the embedding model only understands English, so a Hindi question would match the wrong pages.
@@ -77,5 +80,7 @@ Why the language is picked, not detected: Whisper often hears spoken Hindi as Ur
 pip install -r requirements.txt
 python ingest.py                         # index the PDFs in data/ once
 python -m streamlit run app.py           # web UI
+node --test tests/flowbar.test.mjs       # flow bar state tests
+python -m unittest tests.test_app       # pipeline tests, fake backend
 python voice_rag.py question.wav Hindi   # terminal: file + language (no file = record from mic)
 ```

@@ -1,0 +1,45 @@
+<div class="hero">
+  <button type="button" class="neu" aria-describedby="neu-hint">
+    <span class="ring" aria-hidden="true"></span>
+    <span class="neu-icon" aria-hidden="true"></span>
+    <span class="neu-label"></span>
+  </button>
+  <p class="neu-hint" id="neu-hint"></p>
+  <div class="starters" role="group" aria-label="Questions to try"></div>
+</div>
+
+<div class="overlay" data-bars="off">
+  <section class="card" aria-labelledby="card-title" hidden></section>
+  <div class="stage" hidden></div>
+  <div class="bar">
+    <div class="view idle active">
+      <button type="button" class="pill" aria-describedby="pill-help">
+        <span class="dot" aria-hidden="true"></span><span class="pill-label">Ask a question</span>
+      </button>
+      <span id="pill-help" class="sr">Click or press slash to type a question. Hold Space to ask by voice.</span>
+    </div>
+    <form class="view type" autocomplete="off">
+      <span class="lines" aria-hidden="true"></span>
+      <input type="text" maxlength="500" spellcheck="false" enterkeyhint="send" placeholder="Ask anything…" aria-label="Your question">
+      <button type="button" class="round ghost mic" aria-label="Talk instead" title="Talk instead"></button>
+      <button type="submit" class="round accent send" aria-label="Send question" title="Send question"></button>
+    </form>
+    <div class="view voice">
+      <button type="button" class="round ghost cancel" aria-label="Cancel" title="Cancel (Esc)"></button>
+      <div class="bars" aria-hidden="true"></div>
+      <button type="button" class="round solid stop"></button>
+    </div>
+  </div>
+  <div class="sr live" aria-live="polite"></div>
+</div>
+
+<template data-icon="mic"><svg viewBox="0 0 16 16"><rect x="5.75" y="1.5" width="4.5" height="8" rx="2.25"/><path d="M3 7.5a5 5 0 0 0 10 0M8 12.5v2"/></svg></template>
+<template data-icon="up"><svg viewBox="0 0 16 16"><path d="M8 13V3M3.75 7.25 8 3l4.25 4.25"/></svg></template>
+<template data-icon="x"><svg viewBox="0 0 16 16"><path d="m4 4 8 8M12 4l-8 8"/></svg></template>
+<template data-icon="stop"><svg viewBox="0 0 16 16"><rect x="4.5" y="4.5" width="7" height="7" rx="1" fill="currentColor"/></svg></template>
+<template data-icon="lines"><svg viewBox="0 0 16 16"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h6"/></svg></template>
+<template data-icon="alert"><svg viewBox="0 0 16 16"><path d="M8 2 1.75 13.25h12.5L8 2ZM8 6.5v3M8 11.4v.1"/></svg></template>
+<template data-icon="sound"><svg viewBox="0 0 16 16"><path d="M2 6v4h2.5L8 13V3L4.5 6H2ZM10.5 6a3 3 0 0 1 0 4M12.5 4a6 6 0 0 1 0 8"/></svg></template>
+<template data-icon="muted"><svg viewBox="0 0 16 16"><path d="M2 6v4h2.5L8 13V3L4.5 6H2ZM10.75 6.25l3.5 3.5M14.25 6.25l-3.5 3.5"/></svg></template>
+<template data-icon="copy"><svg viewBox="0 0 16 16"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M3.5 10.5h-.25A.75.75 0 0 1 2.5 9.75v-6.5c0-.4.35-.75.75-.75h6.5c.4 0 .75.35.75.75v.25"/></svg></template>
+<template data-icon="play"><svg viewBox="0 0 16 16"><path d="M5 3v10l8-5-8-5Z"/></svg></template>
