@@ -155,6 +155,7 @@ function create(root) {
     const view = mode === "typing" ? ".type" : BUSY.includes(mode) ? ".voice" : ".idle";
     for (const v of root.querySelectorAll(".view")) v.classList.toggle("active", v.matches(view));
     overlay.dataset.bars = mode === "thinking" || mode === "transcribing" ? "shimmer" : mode === "listening" || mode === "speaking" ? "live" : "off";
+    overlay.toggleAttribute("data-recording", mode === "listening");
     $(".dot").dataset.tone = state.tone;
 
     stopBtn.hidden = mode !== "listening" && mode !== "speaking";
@@ -278,7 +279,7 @@ function create(root) {
         h("p", {}, e.detail),
         h("p", {}, h("strong", {}, "Still works: "), e.works || "You can type instead: press / or click the bar."),
         h("div", { class: "actions" },
-          e.retry && h("button", { type: "button", class: "btn primary", onclick: () => ask(state.question) }, "Try again"), typeBtn)),
+          e.retry && h("button", { type: "button", class: "btn primary", onclick: () => ask(state.question) }, "Try again"), !data.limit && typeBtn)),
     ];
   }
 
@@ -313,16 +314,15 @@ function create(root) {
     if (analyser) {
       analyser.getByteFrequencyData(bins);
       target = levelsFrom(bins, analyser.context.sampleRate, analyser.fftSize);
+      // A low wave under the voice, so the bar looks alive in a pause; speech rises well above it.
+      if (state.mode === "listening") target = target.map((v, i) => Math.max(v, 0.1 + 0.08 * Math.sin(t / 220 - Math.abs(i - 10) * 0.7)));
     } else if (player?.fake) { // the browser's own voice can't be measured
       target = levels.map((_, i) => (0.35 + 0.3 * Math.sin(t / 130 + i * 0.9)) * (1 - Math.abs(i - 10) / 16));
     }
     levels = levels.map((p, i) => p + (target[i] - p) * (target[i] > p ? 0.55 : 0.18));
     const avg = levels.reduce((a, b) => a + b, 0) / 21;
-    const lit = Math.round(Math.min(1, avg * 2.2) * 21);
-    bars.forEach((el, i) => {
-      el.style.transform = calm.matches ? "scaleY(.5)" : `scaleY(${0.12 + 0.88 * levels[i]})`;
-      el.style.opacity = calm.matches && Math.abs(i - 10) * 2 >= lit ? ".25" : "1";
-    });
+    // Runs under reduced motion too: small, and it is the only proof that the microphone hears you.
+    bars.forEach((el, i) => { el.style.transform = `scaleY(${0.12 + 0.88 * levels[i]})`; });
     hero.style.setProperty("--level", Math.min(1, avg * 2.2).toFixed(3));
   }
 
@@ -330,7 +330,7 @@ function create(root) {
     cancelAnimationFrame(raf);
     raf = 0;
     levels.fill(0);
-    for (const el of bars) { el.style.transform = ""; el.style.opacity = ""; }
+    for (const el of bars) el.style.transform = "";
     hero.style.removeProperty("--level");
   }
 
@@ -344,8 +344,18 @@ function create(root) {
   }
 
   // ---- Listening ----
+  /** With no questions left, say so before anyone talks or types for nothing. app.py enforces the limit. */
+  function limitReached() {
+    if (!data.limit) return false;
+    if (state.mode === "result" || state.mode === "error") dispatch({ type: "cancel" });
+    state = { ...state, question: "" }; // the last question was answered, so don't quote it here
+    dispatch({ type: "error", error: { ...data.limit } });
+    return true;
+  }
+
   async function startListening() {
     stopSpeaking();
+    if (limitReached()) return;
     if (!dispatch({ type: "listen" })) return;
     askId = null;
     input.value = "";
@@ -418,6 +428,7 @@ function create(root) {
 
   function openTyping() {
     stopSpeaking();
+    if (limitReached()) return;
     dispatch({ type: "type" });
     input.focus();
   }

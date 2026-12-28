@@ -105,6 +105,8 @@ def friendly(err):
     if "429" in str(err) or "rate limit" in str(err).lower():
         return ("The voice service's quota is used up for now (Gemini's free voice allows 10 answers a day)."
                 " It resets daily, or you can upgrade at ai.dev/rate-limit.")
+    if "UNAVAILABLE" in str(err):
+        return "Gemini is too busy right now. This usually passes quickly, so try again in a moment."
     if isinstance(err, OSError) and "connect" in str(err).lower():
         return "I couldn't reach the internet. Check your connection and try again."
     return str(err)
@@ -207,6 +209,10 @@ with st.sidebar:
 
 # ---- Main: voice conversation ----
 MAX_QUESTION, MAX_AUDIO = 500, 10 * 1024 * 1024
+# shortcut: counted per sign-in, so signing in again gives 5 more; count per server and day to really cap API costs
+QUESTION_LIMIT = 5
+LIMIT_REACHED = {"title": f"You've used all {QUESTION_LIMIT} questions", "detail": "Sign out and sign in again to ask more.",
+                 "works": "You can open your past answers on this page and play them again."}
 AUDIO_SUFFIX = {"audio/webm": ".webm", "audio/ogg": ".ogg", "audio/mp4": ".m4a"}  # what browsers record; Groq reads the suffix
 STAGES = {"transcribe": "Transcribing", "search": "Searching your documents", "answer": "Writing the answer"}
 
@@ -273,6 +279,8 @@ def once(job, fn, *args, timeout=None):
 def run_step(job):
     """Do one step, then rerun: the bar shows each stage, and a cancel or a new question lands between steps.
     A cancelled run can't write its late result, because Streamlit stops a replaced run at its next session access."""
+    if job["step"] in ("transcribe", "search") and len(ss.history) >= QUESTION_LIMIT:
+        return fail(job, **LIMIT_REACHED)
     if job["step"] == "transcribe":
         try:
             question = once(job, hear, job)
@@ -335,13 +343,15 @@ stage = STAGES.get(job["step"]) if job else None
 flow_bar(
     key="flow",
     data={**({"id": job["id"], "question": job["question"], "stage": stage} if stage else ss.reply or {}),
-          "starters": bool(docs) and not ss.history},
+          "starters": bool(docs) and not ss.history,
+          "limit": LIMIT_REACHED if len(ss.history) >= QUESTION_LIMIT else None},
     on_ask_change=on_ask,
     on_cancel_change=on_cancel,
 )
 
 if ss.history:
     st.subheader("Your questions")
+    st.caption(f"{QUESTION_LIMIT - len(ss.history)} of {QUESTION_LIMIT} questions left")
 for i, turn in reversed(list(enumerate(ss.history))):
     with st.expander(plain(turn["question"]), key=f"turn_{turn['id']}"):
         st.markdown(plain(turn["answer"]))
